@@ -1,0 +1,19 @@
+ERC report (2026-11-30T17:49:47, Encoding UTF8)
+Report includes: Errors, Warnings, Exclusions
+
+***** Sheet /Filters/
+
+***** Sheet /
+[pin_to_pin]: Pins of type Power output and Power output are connected
+    ; error (excluded)
+    @(5750 mils, 5050 mils): Symbol A201 Pin 3 [GND, Power output, Line]
+    @(6650 mils, 4550 mils): Symbol A201 Pin 33 [AGND, Power output, Line]
+    Apparently it is a quirk with GND and AGND being connected this is just due to the symbol
+
+ ** ERC messages: 1  Errors 1  Warnings 0
+
+ ** Ignored checks:
+    - Global label only appears once in the schematic
+    - Four connection points are joined together
+    - SPICE model issue
+    - Assigned footprint doesn't match footprint filters
