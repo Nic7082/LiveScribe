@@ -1,11 +1,3 @@
-numpy
-scipy
-librosa
 pyserial
+whisper-live
 sounddevice
-soundfile
-torch
-torchaudio
-openai-whisper
-matplotlib
-pytest
