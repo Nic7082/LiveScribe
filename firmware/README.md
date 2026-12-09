@@ -12,4 +12,17 @@ cmake ..
 make
 ```
 
-`livescribe_fw.uf2` is generated in the build directory. USB stdio is enabled for the USB CDC data connection and UART stdio is disabled. Packet framing and ping-pong DMA handling are starter interfaces and still require implementation.
+`livescribe_fw.uf2` is generated in the build directory. USB stdio is enabled for the USB CDC data connection and UART stdio is disabled.
+
+## Data path
+
+The ADC samples GPIO26+`ADC_CHANNEL` at `SAMPLE_RATE_HZ`. Two DMA channels, chained to each other, fill two `FRAME_SIZE_SAMPLES` buffers in turn, so capture never pauses. Each finished buffer is sent as one binary packet over USB CDC (CRLF translation is turned off). The packet layout is documented in `include/packet_protocol.h` and matches `software/src/serial_listener.py`. If a buffer is overwritten before the main loop reads it, the sequence number skips ahead so the host can detect the gap.
+
+## Host-side framing test
+
+`tests/test_packet_framing.c` and `src/packet_protocol.c` build on a PC with no Pico SDK. From `firmware/`:
+
+```sh
+cc -std=c11 -Wall -Wextra -Iinclude tests/test_packet_framing.c src/packet_protocol.c -o test_packet_framing
+./test_packet_framing
+```

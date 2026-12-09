@@ -2,6 +2,7 @@ numpy
 scipy
 librosa
 pyserial
+sounddevice
 soundfile
 torch
 torchaudio
