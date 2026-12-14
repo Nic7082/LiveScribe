@@ -10,7 +10,8 @@ Metrics computed:
        - DSP conditioning & spectral subtraction compute time
        - Packet arrival -> DSP completion latency
        - DSP completion -> WebSocket send (queue + chunking) latency
-       - WebSocket send -> WhisperLive first partial response (inference + RTT)
+       - WebSocket send -> partial covering that send's audio (inference + RTT), matched
+         via WhisperLive segment ``end`` timestamps
     3. Speech-onset -> First Partial Transcript (Time-to-First-Word, TTFW)
     4. Speech-onset -> Committed Transcript (utterance finalization latency)
     5. DSP Real-Time Factor (RTF)
@@ -28,6 +29,7 @@ Usage, from the repository root:
 from __future__ import annotations
 
 import argparse
+import bisect
 import math
 import queue
 import statistics
@@ -36,7 +38,6 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,51 @@ DEFAULT_ONSET_DBFS = -38.0
 UTTERANCE_SILENCE_RESET_S = 0.8
 BEEP_FREQ_HZ = 1000.0
 BEEP_DURATION_S = 0.15
+BEEP_INTERVAL_S = 1.5  # gap between beeps; long enough for the previous one to be detected or time out
+BEEP_DETECT_RATIO = 0.5  # fraction of a frame's AC power that must sit at BEEP_FREQ_HZ
+BEEP_TIMEOUT_S = 1.0  # a beep not heard within this long is counted as missed
+BEEP_MUTE_TAIL_S = 0.5  # extra time after a beep during which speech-onset detection is ignored
+DEFAULT_BEEP_COUNT = 5
+
+
+def tone_power_ratio(samples, freq_hz: float = BEEP_FREQ_HZ) -> float:  # noqa: ANN001
+    """Return the fraction of a frame's AC power at ``freq_hz`` (0..1), via a single-bin DFT.
+
+    Works on raw unsigned ADC samples because the mean is removed first. For a pure
+    tone x = A·sin(ωn), |X(ω)| = A·N/2 and var(x) = A²/2, so 2|X|²/(N²·var) = 1.
+    """
+    x = np.asarray(samples, dtype=np.float64)
+    n = len(x)
+    if n == 0:
+        return 0.0
+    x = x - x.mean()
+    var = float(np.mean(x * x))
+    if var <= 0.0:
+        return 0.0
+    phase = 2.0 * np.pi * freq_hz * np.arange(n) / config.SAMPLE_RATE_HZ
+    re = float(np.dot(x, np.cos(phase)))
+    im = float(np.dot(x, np.sin(phase)))
+    return min(1.0, 2.0 * (re * re + im * im) / (n * n * var))
+
+
+def tone_onset_index(samples, freq_hz: float = BEEP_FREQ_HZ) -> int:  # noqa: ANN001
+    """Return the sample index where a ``freq_hz`` tone starts inside ``samples``.
+
+    Demodulates to baseband (x·e^{-jωn}) and averages over exactly one tone period,
+    which cancels the 2ω image and leaves the tone's amplitude envelope. For a step
+    onset at sample s, the envelope reaches half its maximum when half the averaging
+    window holds tone, i.e. at window start s - period/2.
+    """
+    x = np.asarray(samples, dtype=np.float64)
+    x = x - x.mean()
+    period = max(1, round(config.SAMPLE_RATE_HZ / freq_hz))
+    if len(x) < period:
+        return 0
+    n = np.arange(len(x))
+    baseband = x * np.exp(-2j * np.pi * freq_hz * n / config.SAMPLE_RATE_HZ)
+    envelope = np.abs(np.convolve(baseband, np.ones(period) / period, mode="valid"))
+    first_half_max = int(np.argmax(envelope >= 0.5 * envelope.max()))
+    return min(len(x) - 1, first_half_max + period // 2)
 
 
 @dataclass
@@ -91,22 +137,67 @@ class LatencyTracker:
     total_audio_s: float = 0.0
     total_dsp_s: float = 0.0
 
+    # Parallel lists: cumulative audio seconds streamed after each send, and that send's wall-clock time.
+    _send_audio_end_s: list[float] = field(default_factory=list)
+    _send_times: list[float] = field(default_factory=list)
+    _sent_audio_s: float = 0.0
+    _max_partial_end_s: float = 0.0
+
     _active_utterance_onset: float | None = None
     _first_partial_recorded: bool = False
     _last_voice_time: float | None = None
-    _last_send_time: float | None = None
     _last_beep_time: float | None = None
+    _beep_mute_until: float = 0.0
+    _prev_frame: tuple[int, object] | None = None  # (sequence, samples) of the last raw packet
+    beeps_missed: int = 0
 
-    def record_packet_rx(self, sequence: int, t_rx: float) -> None:
+    def record_packet_rx(self, sequence: int, t_rx: float, samples=None) -> None:  # noqa: ANN001
         with self._lock:
             self._packet_rx_times[sequence] = t_rx
             if len(self._packet_rx_times) > config.QUEUE_MAXSIZE * 2:
                 oldest_key = next(iter(self._packet_rx_times))
                 del self._packet_rx_times[oldest_key]
+            pending_beep = self._last_beep_time
+            prev_frame = self._prev_frame
+            if samples is not None:
+                self._prev_frame = (sequence, samples)
 
-    def record_beep(self, t_beep: float) -> None:
+        # A packet that arrives before the tone left the speaker cannot contain it.
+        if pending_beep is None or samples is None or t_rx < pending_beep:
+            return
+        ratio = tone_power_ratio(samples)
+
+        t_onset = None
+        if ratio >= BEEP_DETECT_RATIO:
+            # Detection fires on the first frame mostly filled with tone, so the onset may
+            # sit late in the previous frame: search both when they are consecutive.
+            current = np.asarray(samples, dtype=np.float64)
+            if prev_frame is not None and prev_frame[0] == sequence - 1:
+                buf = np.concatenate((np.asarray(prev_frame[1], dtype=np.float64), current))
+            else:
+                buf = current
+            # t_rx is when the frame's last sample became available; earlier samples were
+            # captured one sample period apart before it.
+            samples_after_onset = len(buf) - 1 - tone_onset_index(buf)
+            t_onset = float(t_rx - samples_after_onset / config.SAMPLE_RATE_HZ)
+
         with self._lock:
-            self._last_beep_time = t_beep
+            if self._last_beep_time != pending_beep:
+                return
+            if t_onset is not None:
+                self.acoustic_loop_ms.append((t_onset - pending_beep) * 1000.0)
+                self._last_beep_time = None
+            elif t_rx - pending_beep > BEEP_TIMEOUT_S:
+                self.beeps_missed += 1
+                self._last_beep_time = None
+
+    def record_beep(self, t_dac: float) -> None:
+        """Arm detection for a beep whose first sample reaches the speaker DAC at ``t_dac``."""
+        with self._lock:
+            if self._last_beep_time is not None:
+                self.beeps_missed += 1
+            self._last_beep_time = t_dac
+            self._beep_mute_until = t_dac + BEEP_DURATION_S + BEEP_MUTE_TAIL_S
 
     def record_dsp(
         self,
@@ -134,7 +225,8 @@ class LatencyTracker:
             self.total_audio_s += n_samples / config.SAMPLE_RATE_HZ
             self._batch_records.append((t_rx, t_end, n_samples / config.SAMPLE_RATE_HZ))
 
-            if dbfs >= self.onset_dbfs:
+            # Ignore the beep itself so it does not open a fake utterance and skew TTFW.
+            if dbfs >= self.onset_dbfs and t_rx > self._beep_mute_until:
                 if (
                     self._active_utterance_onset is None
                     or (
@@ -146,28 +238,50 @@ class LatencyTracker:
                     self._first_partial_recorded = False
                 self._last_voice_time = t_rx
 
-    def record_send(self, t_send: float) -> None:
+    def record_send(self, t_send: float, chunk_audio_s: float) -> None:
         with self._lock:
-            self._last_send_time = t_send
+            self._sent_audio_s += chunk_audio_s
+            self._send_audio_end_s.append(self._sent_audio_s)
+            self._send_times.append(t_send)
             while self._batch_records:
                 _t_rx, t_dsp_end, _dur = self._batch_records.popleft()
                 self.dsp_to_send_ms.append(max(0.0, (t_send - t_dsp_end) * 1000.0))
 
-    def record_partial(self, text: str, t_partial: float) -> None:
+    def _match_send_to_partial(self, segments, t_partial: float) -> None:  # noqa: ANN001
+        """Time a partial from the send that delivered the newest audio it transcribes.
+
+        WhisperLive stamps each segment with ``end`` in seconds of streamed audio, so the
+        chunk whose cumulative audio end first reaches ``end`` is the one that completed
+        it. Only partials that extend coverage are counted: a re-decode of audio already
+        measured would just add the time spent waiting for the next inference pass.
+        Caller must hold ``self._lock``.
+        """
+        if not segments or not self._send_times:
+            return
+        try:
+            seg_end_s = float(segments[-1]["end"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if seg_end_s <= self._max_partial_end_s:
+            return
+        self._max_partial_end_s = seg_end_s
+
+        # Whisper timestamps can overshoot what was sent; clamp to the latest send.
+        idx = min(bisect.bisect_left(self._send_audio_end_s, seg_end_s), len(self._send_times) - 1)
+        t_send = self._send_times[idx]
+        if t_partial >= t_send:
+            self.send_to_partial_ms.append((t_partial - t_send) * 1000.0)
+
+    def record_partial(self, text: str, t_partial: float, segments=None) -> None:  # noqa: ANN001
         if not text.strip():
             return
         with self._lock:
-            if self._last_send_time is not None and t_partial >= self._last_send_time:
-                self.send_to_partial_ms.append((t_partial - self._last_send_time) * 1000.0)
+            self._match_send_to_partial(segments, t_partial)
 
             if self._active_utterance_onset is not None and not self._first_partial_recorded:
                 e2e_ms = (t_partial - self._active_utterance_onset) * 1000.0 + self.pico_frame_ms
                 self.ttfw_ms.append(e2e_ms)
                 self._first_partial_recorded = True
-
-            if self._last_beep_time is not None:
-                self.acoustic_loop_ms.append((t_partial - self._last_beep_time) * 1000.0)
-                self._last_beep_time = None
 
     def record_committed(self, text: str, t_commit: float) -> None:
         if not text.strip():
@@ -188,11 +302,11 @@ class TimestampedQueue(queue.Queue):
         self.tracker = tracker
 
     def put_nowait(self, item: AudioPacket) -> None:
-        self.tracker.record_packet_rx(item.sequence, time.perf_counter())
+        self.tracker.record_packet_rx(item.sequence, time.perf_counter(), item.samples)
         super().put_nowait(item)
 
     def put(self, item: AudioPacket, block: bool = True, timeout: float | None = None) -> None:
-        self.tracker.record_packet_rx(item.sequence, time.perf_counter())
+        self.tracker.record_packet_rx(item.sequence, time.perf_counter(), item.samples)
         super().put(item, block=block, timeout=timeout)
 
 
@@ -229,14 +343,16 @@ class InstrumentedSpeechPredictor(SpeechPredictor):
         orig_send = raw_client.send
 
         def timed_send(data: bytes, pcm_format: str = config.DEFAULT_PCM_FORMAT) -> None:
-            tracker.record_send(time.perf_counter())
+            bytes_per_sample = 4 if pcm_format == "float32" else 2
+            chunk_audio_s = len(data) / bytes_per_sample / config.SAMPLE_RATE_HZ
+            tracker.record_send(time.perf_counter(), chunk_audio_s)
             orig_send(data, pcm_format=pcm_format)
 
         raw_client.send = timed_send
         return raw_client
 
     def _on_partial(self, text: str, segments) -> None:  # noqa: ANN001
-        self.tracker.record_partial(text, time.perf_counter())
+        self.tracker.record_partial(text, time.perf_counter(), segments)
         super()._on_partial(text, segments)
 
     def _on_committed(self, text: str, segments) -> None:  # noqa: ANN001
@@ -245,13 +361,66 @@ class InstrumentedSpeechPredictor(SpeechPredictor):
 
 
 def play_sync_beep(tracker: LatencyTracker) -> None:
-    """Emit a short 1 kHz tone via sounddevice and record its exact playback timestamp."""
+    """Play a short 1 kHz tone and arm detection at the moment it reaches the speaker DAC.
+
+    The timestamp comes from PortAudio's ``outputBufferDacTime`` inside the stream
+    callback, so audio driver buffering is excluded from the acoustic-loop figure.
+    """
     import sounddevice as sd
 
     t = np.arange(int(config.SAMPLE_RATE_HZ * BEEP_DURATION_S), dtype=np.float32) / config.SAMPLE_RATE_HZ
     tone = (0.5 * np.sin(2.0 * np.pi * BEEP_FREQ_HZ * t)).astype(np.float32)
-    tracker.record_beep(time.perf_counter())
-    sd.play(tone, samplerate=config.SAMPLE_RATE_HZ, blocking=True)
+    state = {"pos": 0, "armed": False}
+    finished = threading.Event()
+
+    def callback(outdata, frames, time_info, _status) -> None:  # noqa: ANN001
+        if not state["armed"]:
+            # Some host APIs (e.g. MME) report zeros here; then the offset is just 0.
+            dac_delay_s = max(0.0, time_info.outputBufferDacTime - time_info.currentTime)
+            tracker.record_beep(time.perf_counter() + dac_delay_s)
+            state["armed"] = True
+        chunk = tone[state["pos"] : state["pos"] + frames]
+        outdata[: len(chunk), 0] = chunk
+        outdata[len(chunk) :, 0] = 0.0
+        state["pos"] += len(chunk)
+        if state["pos"] >= len(tone):
+            raise sd.CallbackStop
+
+    with sd.OutputStream(
+        samplerate=config.SAMPLE_RATE_HZ,
+        channels=1,
+        dtype="float32",
+        callback=callback,
+        finished_callback=finished.set,
+    ):
+        finished.wait(timeout=BEEP_DURATION_S + 2.0)
+
+
+def run_beep_schedule(
+    tracker: LatencyTracker,
+    processor: SignalProcessor,
+    predictor: SpeechPredictor,
+    stop_event: threading.Event,
+    count: int,
+) -> None:
+    """Play ``count`` beeps once WhisperLive is ready and the noise profile is calibrated.
+
+    Beeping earlier would put the tone into the spectral-subtraction noise estimate,
+    which would then suppress 1 kHz for the rest of the session.
+    """
+    while not stop_event.is_set():
+        if predictor.counts["ready"] > 0 and processor.denoiser.is_calibrated:
+            break
+        stop_event.wait(0.1)
+
+    for _ in range(count):
+        if stop_event.wait(BEEP_INTERVAL_S):
+            return
+        try:
+            play_sync_beep(tracker)
+        except Exception as exc:  # noqa: BLE001
+            print(f"\nBeep playback failed: {exc}", file=sys.stderr, flush=True)
+            return
 
 
 def _summarize(values: list[float]) -> str:
@@ -291,8 +460,11 @@ def print_latency_report(tracker: LatencyTracker) -> None:
     print("End-to-End Mouth-to-Terminal Estimates:")
     print(f"  First Partial (TTFW):            {_summarize(tracker.ttfw_ms)}")
     print(f"  Finalized Utterance (Commit):    {_summarize(tracker.commit_latency_ms)}")
-    if tracker.acoustic_loop_ms:
-        print(f"  Acoustic Beep -> First Partial:  {_summarize(tracker.acoustic_loop_ms)}")
+    if tracker.acoustic_loop_ms or tracker.beeps_missed:
+        print(f"  Speaker DAC -> mic onset (beep): {_summarize(tracker.acoustic_loop_ms)}")
+        print(f"    (acoustic + ADC + USB transit; add {tracker.pico_frame_ms:.0f} ms worst-case frame wait)")
+        if tracker.beeps_missed:
+            print(f"  Beeps not detected:              {tracker.beeps_missed}")
     print(f"  DSP Real-Time Factor (RTF):      {rtf:.5f} (must be < 1.0)")
     print("=" * 72)
 
@@ -314,7 +486,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--beep",
         action="store_true",
-        help="Emit a 1 kHz speaker tone at startup (and optionally trigger acoustic loop measurement).",
+        help="Play 1 kHz speaker tones after calibration and time speaker -> mic -> USB arrival.",
+    )
+    parser.add_argument(
+        "--beep-count",
+        type=int,
+        default=DEFAULT_BEEP_COUNT,
+        help=f"Number of beeps to play with --beep, {BEEP_INTERVAL_S} s apart (default: {DEFAULT_BEEP_COUNT}).",
     )
     return parser
 
@@ -326,7 +504,7 @@ def run_latency_benchmark(
     listener_factory=None,  # noqa: ANN001
 ) -> LatencyTracker:
     """Run the instrumented live pipeline and return the populated ``LatencyTracker``."""
-    out_path: Path = args.out or Path(f"pico_transcript_{datetime.now():%Y%m%d_%H%M%S}.txt")
+    out_path: Path = args.out or config.transcript_path()
     noise_ref = load_noise_wav(args.noise_wav, config.SAMPLE_RATE_HZ) if args.noise_wav else None
 
     tracker = LatencyTracker(chunk_ms=float(args.chunk_ms), onset_dbfs=args.onset_dbfs)
@@ -377,8 +555,14 @@ def run_latency_benchmark(
     listener.start()
     processor_worker.start()
 
+    beep_thread = None
     if args.beep:
-        play_sync_beep(tracker)
+        beep_thread = threading.Thread(
+            target=run_beep_schedule,
+            args=(tracker, processor, predictor, stop_event, args.beep_count),
+            daemon=True,
+        )
+        beep_thread.start()
 
     predictor.run_stream(
         cleaned_queue=cleaned_batches,
@@ -392,6 +576,8 @@ def run_latency_benchmark(
     stop_event.set()
     listener.join(timeout=config.THREAD_JOIN_TIMEOUT_S)
     processor_worker.join(timeout=config.THREAD_JOIN_TIMEOUT_S)
+    if beep_thread is not None:
+        beep_thread.join(timeout=config.THREAD_JOIN_TIMEOUT_S)
 
     transcript = predictor.get_transcript()
     if transcript:

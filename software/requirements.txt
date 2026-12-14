@@ -1,3 +1,11 @@
+# Core pipeline (software/src)
 pyserial
+numpy
+scipy
 whisper-live
-sounddevice
+
+# Tools (software/tools)
+sounddevice     # live playback: listen_to_pico.py, latency_calculator.py
+soundfile       # WAV I/O: spectral_subtraction.py
+matplotlib      # plots: spectral_subtraction.py
+jiwer           # word error rate: wer_calculator.py

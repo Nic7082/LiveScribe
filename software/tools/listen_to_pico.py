@@ -27,7 +27,6 @@ import sys
 import threading
 import time
 import wave
-from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -128,7 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", help="Serial port (default: auto-detect the Pico, e.g. COM5).")
     parser.add_argument("--seconds", type=float, help="Stop after this many seconds (default: Ctrl+C).")
-    parser.add_argument("--out", type=Path, help="Output WAV path (default: pico_capture_<time>.wav).")
+    parser.add_argument(
+        "--out",
+        type=config.wav_path,
+        help="Output WAV name, saved in outputs/wav/ unless an absolute path (default: pico_capture_<time>.wav).",
+    )
     parser.add_argument("--gain", type=float, default=config.DEFAULT_GAIN, help="Digital gain applied after DC removal.")
     parser.add_argument("--live", action="store_true", help="Play audio in real time (needs sounddevice).")
     parser.add_argument("--no-playback", action="store_true", help="Don't play the WAV when finished.")
@@ -165,7 +168,7 @@ def play_wav(path: Path) -> None:
 def main() -> int:
     args = build_parser().parse_args()
     port = resolve_port(args.port)
-    out_path: Path = args.out or Path(f"pico_capture_{datetime.now():%Y%m%d_%H%M%S}.wav")
+    out_path: Path = args.out or config.wav_path()
 
     player = None
     if args.live:

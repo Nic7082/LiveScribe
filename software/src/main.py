@@ -33,7 +33,6 @@ import queue
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = next(
@@ -76,14 +75,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seconds", type=float, help="Stop after this many seconds (default: Ctrl+C).")
     parser.add_argument(
         "--out",
-        type=Path,
-        help="Transcript text file (default: pico_transcript_<time>.txt).",
+        type=config.transcript_path,
+        help="Transcript file name, saved in outputs/transcripts/ unless an absolute path "
+        "(default: pico_transcript_<time>.txt).",
     )
     parser.add_argument(
         "--save-wav",
-        type=Path,
+        type=config.wav_path,
         metavar="FILE",
-        help="Also save exactly the denoised audio sent to WhisperLive (for debugging).",
+        help="Also save exactly the denoised audio sent to WhisperLive, in outputs/wav/ "
+        "unless an absolute path (for debugging).",
     )
     parser.add_argument("--gain", type=float, default=config.DEFAULT_GAIN, help="Digital gain applied after DC removal.")
     parser.add_argument(
@@ -126,7 +127,7 @@ def run_pipeline(
     listener_factory=None,  # noqa: ANN001
 ) -> int:
     """Wire and run serial_listener -> signal_processor -> speech_predictor -> terminal."""
-    out_path: Path = args.out or Path(f"pico_transcript_{datetime.now():%Y%m%d_%H%M%S}.txt")
+    out_path: Path = args.out or config.transcript_path()
     noise_ref = load_noise_wav(args.noise_wav, config.SAMPLE_RATE_HZ) if args.noise_wav else None
 
     raw_packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)

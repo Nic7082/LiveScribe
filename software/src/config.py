@@ -11,6 +11,44 @@ Centralizes constants shared across:
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
+
+# Output locations (fixed relative to the repo, so they do not depend on the working directory)
+REPO_ROOT = Path(__file__).resolve().parents[2]  # software/src/config.py -> LiveScribe/
+OUTPUTS_DIR = REPO_ROOT / "outputs"
+TRANSCRIPTS_DIR = OUTPUTS_DIR / "transcripts"
+WAV_DIR = OUTPUTS_DIR / "wav"
+
+
+def _output_path(folder: Path, name: str | Path | None, default_stem: str, suffix: str) -> Path:
+    """Place a relative or missing name inside ``folder``; keep absolute paths as given."""
+    if name is None:
+        path = folder / f"{default_stem}_{datetime.now():%Y%m%d_%H%M%S}{suffix}"
+    else:
+        path = Path(name)
+        if not path.is_absolute():
+            path = folder / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def transcript_path(name: str | Path | None = None) -> Path:
+    """Transcript file in ``outputs/transcripts/`` (timestamped when ``name`` is None).
+
+    Also usable as an argparse ``type=`` so ``--out talk.txt`` lands in the same folder.
+    """
+    return _output_path(TRANSCRIPTS_DIR, name, "pico_transcript", ".txt")
+
+
+def wav_path(name: str | Path | None = None, default_stem: str = "pico_capture") -> Path:
+    """WAV file in ``outputs/wav/`` (timestamped when ``name`` is None).
+
+    Also usable as an argparse ``type=`` so ``--save-wav sent.wav`` lands in the same folder.
+    """
+    return _output_path(WAV_DIR, name, default_stem, ".wav")
+
+
 # Audio & framing
 SAMPLE_RATE_HZ = 16_000
 FRAME_SIZE_SAMPLES = 320  # 20 ms at 16 kHz

@@ -23,7 +23,6 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 from jiwer import process_words
@@ -207,7 +206,7 @@ def run_wer_pipeline(
     listener_factory=None,  # noqa: ANN001
 ) -> tuple[int, str]:
     """Run the Pico-to-text pipeline with graceful Ctrl+C shutdown and transcript flushing."""
-    out_path: Path = args.out or Path(f"pico_transcript_{datetime.now():%Y%m%d_%H%M%S}.txt")
+    out_path: Path = args.out or config.transcript_path()
     noise_ref = load_noise_wav(args.noise_wav, config.SAMPLE_RATE_HZ) if args.noise_wav else None
 
     raw_packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)

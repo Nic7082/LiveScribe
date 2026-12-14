@@ -8,8 +8,10 @@ from scipy.signal import welch, spectrogram
 
 # ==================== SETTINGS ====================
 BASE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_DIR.parents[1]  # software/tools -> LiveScribe/
 INPUT_WAV = BASE_DIR / "test_long.wav"
-OUTPUT_WAV = BASE_DIR / "output_subtract.wav"
+OUTPUT_WAV = REPO_ROOT / "outputs" / "wav" / "output_subtract.wav"
+OUTPUT_PLOT = REPO_ROOT / "outputs" / "plots" / "output_subtract.png"
 STRENGTH = 1.0          # Try 0.5, 1.0, 1.5
 NOISE_START = 30.4      # Seconds; verify this region is speech-free
 NOISE_DURATION = 3.5   # Seconds
@@ -53,6 +55,7 @@ def main():
     t = perf_counter()
     y = spectral_subtraction(x, sr, x[start:end], STRENGTH)
     elapsed = perf_counter()-t
+    OUTPUT_WAV.parent.mkdir(parents=True, exist_ok=True)
     sf.write(OUTPUT_WAV, np.clip(y, -1, 1), sr, subtype='PCM_16')
     print(f'Saved: {OUTPUT_WAV}')
     print(f'Audio: {len(x)/sr:.3f}s; DSP: {elapsed:.3f}s; RTF: {elapsed/(len(x)/sr):.4f}')
@@ -84,6 +87,7 @@ def main():
             mesh = axis.pcolormesh(t,f,db, shading='auto', vmin=vmax-80, vmax=vmax)
             axis.set(title=label+' spectrogram', xlabel='Seconds', ylabel='Hz')
         fig.colorbar(mesh, ax=list(ax[4:]), label='dB/Hz')
-        fig.savefig(OUTPUT_WAV.with_suffix('.png'), dpi=140); plt.show()
+        OUTPUT_PLOT.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(OUTPUT_PLOT, dpi=140); print(f'Saved: {OUTPUT_PLOT}'); plt.show()
 
 if __name__ == '__main__': main()

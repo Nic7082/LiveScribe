@@ -33,7 +33,6 @@ import sys
 import threading
 import time
 import wave
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -97,14 +96,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seconds", type=float, help="Stop after this many seconds (default: Ctrl+C).")
     parser.add_argument(
         "--out",
-        type=Path,
-        help="Transcript text file (default: pico_transcript_<time>.txt).",
+        type=config.transcript_path,
+        help="Transcript file name, saved in outputs/transcripts/ unless an absolute path "
+        "(default: pico_transcript_<time>.txt).",
     )
     parser.add_argument(
         "--save-wav",
-        type=Path,
+        type=config.wav_path,
         metavar="FILE",
-        help="Also save exactly the audio sent to WhisperLive (for debugging).",
+        help="Also save exactly the audio sent to WhisperLive, in outputs/wav/ "
+        "unless an absolute path (for debugging).",
     )
     parser.add_argument("--gain", type=float, default=config.DEFAULT_GAIN, help="Digital gain applied after DC removal.")
     parser.add_argument("--host", default=config.DEFAULT_WHISPER_HOST, help="WhisperLive server host.")
@@ -133,7 +134,7 @@ def main() -> int:
     except ImportError:
         sys.exit("whisper-live is not installed in this Python environment: pip install whisper-live")
 
-    out_path: Path = args.out or Path(f"pico_transcript_{datetime.now():%Y%m%d_%H%M%S}.txt")
+    out_path: Path = args.out or config.transcript_path()
     committed: list[str] = []   # finalized text, in order
     pending = {"text": ""}      # latest in-progress text, not yet finalized
     counts = {"ready": 0, "partial": 0, "committed": 0}
