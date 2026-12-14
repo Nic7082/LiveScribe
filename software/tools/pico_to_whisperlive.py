@@ -42,16 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from software.src import config  # noqa: E402
 from software.src.serial_listener import AudioPacket, SerialListener  # noqa: E402
-from software.tools.listen_to_pico import (  # noqa: E402
-    FRAME_SIZE_SAMPLES,
-    MAX_SILENCE_FILL_FRAMES,
-    SAMPLE_RATE_HZ,
-    DCBlocker,
-    resolve_port,
-)
-
-SERIAL_BAUD = 921600  # same as listen_to_pico.py (USB CDC ignores it anyway)
+from software.tools.listen_to_pico import DCBlocker, resolve_port  # noqa: E402
 
 
 class AudioSender:
@@ -62,11 +55,17 @@ class AudioSender:
     same result, and the server must run WITHOUT --raw_pcm_input.
     """
 
-    def __init__(self, client, chunk_ms: int, fmt: str, wav: wave.Wave_write | None) -> None:  # noqa: ANN001
+    def __init__(
+        self,
+        client,  # noqa: ANN001
+        chunk_ms: int = config.DEFAULT_CHUNK_MS,
+        fmt: str = config.DEFAULT_PCM_FORMAT,
+        wav: wave.Wave_write | None = None,
+    ) -> None:
         self.client = client
         self.fmt = fmt
         self.wav = wav
-        self.chunk_bytes = 2 * int(SAMPLE_RATE_HZ * chunk_ms / 1000)
+        self.chunk_bytes = config.WAV_SAMPLE_WIDTH_BYTES * int(config.SAMPLE_RATE_HZ * chunk_ms / 1000)
         self.sent_samples = 0
         self._buf = bytearray()
 
@@ -85,30 +84,41 @@ class AudioSender:
         if self.wav is not None:
             self.wav.writeframes(data)
         if self.fmt == "float32":
-            samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+            samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / config.PCM_INT16_MAX_ABS
             self.client.send(samples.tobytes(), pcm_format="float32")
         else:
             self.client.send(data, pcm_format="int16")
-        self.sent_samples += len(data) // 2
+        self.sent_samples += len(data) // config.WAV_SAMPLE_WIDTH_BYTES
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", help="Serial port (default: auto-detect the Pico, e.g. COM5).")
     parser.add_argument("--seconds", type=float, help="Stop after this many seconds (default: Ctrl+C).")
-    parser.add_argument("--out", type=Path,
-                        help="Transcript text file (default: pico_transcript_<time>.txt).")
-    parser.add_argument("--save-wav", type=Path, metavar="FILE",
-                        help="Also save exactly the audio sent to WhisperLive (for debugging).")
-    parser.add_argument("--gain", type=float, default=1.0, help="Digital gain applied after DC removal.")
-    parser.add_argument("--host", default="localhost", help="WhisperLive server host.")
-    parser.add_argument("--server-port", type=int, default=9090, help="WhisperLive server port.")
-    parser.add_argument("--model", default="small", help="Whisper model size (tiny/base/small/...).")
-    parser.add_argument("--lang", default="en", help="Language code, e.g. en.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="Transcript text file (default: pico_transcript_<time>.txt).",
+    )
+    parser.add_argument(
+        "--save-wav",
+        type=Path,
+        metavar="FILE",
+        help="Also save exactly the audio sent to WhisperLive (for debugging).",
+    )
+    parser.add_argument("--gain", type=float, default=config.DEFAULT_GAIN, help="Digital gain applied after DC removal.")
+    parser.add_argument("--host", default=config.DEFAULT_WHISPER_HOST, help="WhisperLive server host.")
+    parser.add_argument("--server-port", type=int, default=config.DEFAULT_WHISPER_PORT, help="WhisperLive server port.")
+    parser.add_argument("--model", default=config.DEFAULT_WHISPER_MODEL, help="Whisper model size (tiny/base/small/...).")
+    parser.add_argument("--lang", default=config.DEFAULT_WHISPER_LANG, help="Language code, e.g. en.")
     parser.add_argument("--vad", action="store_true", help="Enable server-side voice activity detection.")
-    parser.add_argument("--format", choices=("float32", "int16"), default="int16",
-                        help="Sample format handed to the client; both reach the server as float32.")
-    parser.add_argument("--chunk-ms", type=int, default=100, help="Audio sent to the server per message.")
+    parser.add_argument(
+        "--format",
+        choices=config.SUPPORTED_PCM_FORMATS,
+        default=config.DEFAULT_PCM_FORMAT,
+        help="Sample format handed to the client; both reach the server as float32.",
+    )
+    parser.add_argument("--chunk-ms", type=int, default=config.DEFAULT_CHUNK_MS, help="Audio sent to the server per message.")
     parser.add_argument("--stats", action="store_true", help="Print level and link statistics once per second.")
     return parser
 
@@ -159,20 +169,22 @@ def main() -> int:
     wav = None
     if args.save_wav:
         wav = wave.open(str(args.save_wav), "wb")
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(SAMPLE_RATE_HZ)
+        wav.setnchannels(config.WAV_CHANNELS)
+        wav.setsampwidth(config.WAV_SAMPLE_WIDTH_BYTES)
+        wav.setframerate(config.SAMPLE_RATE_HZ)
 
-    packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=500)
+    packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)
     stop_event = threading.Event()
-    listener = SerialListener(port, SERIAL_BAUD, packets, stop_event)
+    listener = SerialListener(port, config.SERIAL_BAUD, packets, stop_event)
     listener.start()
 
-    dc = DCBlocker(SAMPLE_RATE_HZ)
+    dc = DCBlocker(config.SAMPLE_RATE_HZ)
     sender = AudioSender(client, args.chunk_ms, args.format, wav)
 
-    print(f"Listening on {port} -> ws://{args.host}:{args.server_port}  "
-          f"(format={args.format}, vad={'on' if args.vad else 'off'}, gain={args.gain})  (Ctrl+C to stop)")
+    print(
+        f"Listening on {port} -> ws://{args.host}:{args.server_port}  "
+        f"(format={args.format}, vad={'on' if args.vad else 'off'}, gain={args.gain})  (Ctrl+C to stop)"
+    )
     start = time.monotonic()
     last_report = start
     win = {"n": 0, "sumsq": 0.0, "clip": 0}
@@ -186,19 +198,22 @@ def main() -> int:
         with client:
             while args.seconds is None or time.monotonic() - start < args.seconds:
                 try:
-                    packet = packets.get(timeout=0.2)
+                    packet = packets.get(timeout=config.CONSUMER_QUEUE_TIMEOUT_S)
                 except queue.Empty:
                     packet = None
 
                 if was_connected and not listener.connected:
                     disconnects += 1
-                    print(f"\n  !! {port} disappeared - the Pico dropped off USB "
-                          f"({listener.last_error}). Waiting for it to come back...", flush=True)
+                    print(
+                        f"\n  !! {port} disappeared - the Pico dropped off USB "
+                        f"({listener.last_error}). Waiting for it to come back...",
+                        flush=True,
+                    )
                 was_connected = listener.connected
 
                 if packet is not None and listener.connect_count > seen_connections:
                     seen_connections = listener.connect_count
-                    uptime_s = packet.sequence * FRAME_SIZE_SAMPLES / SAMPLE_RATE_HZ
+                    uptime_s = packet.sequence * config.FRAME_SIZE_SAMPLES / config.SAMPLE_RATE_HZ
                     label = "connected" if seen_connections == 1 else "RECONNECTED"
                     print(f"\n  {label}: Pico uptime ~{uptime_s:.1f} s (seq {packet.sequence})", flush=True)
 
@@ -206,9 +221,9 @@ def main() -> int:
                     # Keep the audio time-aligned: fill lost frames with silence.
                     lost = listener.stats.frames_lost - last_lost
                     last_lost = listener.stats.frames_lost
-                    if 0 < lost <= MAX_SILENCE_FILL_FRAMES and total_samples:
-                        sender.push(bytes(2 * FRAME_SIZE_SAMPLES * lost))
-                        total_samples += FRAME_SIZE_SAMPLES * lost
+                    if 0 < lost <= config.MAX_SILENCE_FILL_FRAMES and total_samples:
+                        sender.push(bytes(config.WAV_SAMPLE_WIDTH_BYTES * config.FRAME_SIZE_SAMPLES * lost))
+                        total_samples += config.FRAME_SIZE_SAMPLES * lost
 
                     pcm, clipped = dc.process(packet.samples, args.gain)
                     sender.push(pcm.tobytes())
@@ -218,7 +233,7 @@ def main() -> int:
                     win["clip"] += clipped
 
                 now = time.monotonic()
-                if now - last_report >= 1.0:
+                if now - last_report >= config.STATS_REPORT_INTERVAL_S:
                     if args.stats:
                         report(listener, win, port)
                     win = {"n": 0, "sumsq": 0.0, "clip": 0}
@@ -228,7 +243,7 @@ def main() -> int:
         pass
     finally:
         stop_event.set()
-        listener.join(timeout=1.0)
+        listener.join(timeout=config.THREAD_JOIN_TIMEOUT_S)
         if wav is not None:
             wav.close()
 
@@ -245,11 +260,15 @@ def main() -> int:
         print("\nNo transcript text was received from WhisperLive.")
 
     s = listener.stats
-    print(f"\nStreamed {sender.sent_samples / SAMPLE_RATE_HZ:.2f} s of audio ({args.format}).")
-    print(f"WhisperLive events: ready={counts['ready']} partial={counts['partial']} "
-          f"committed={counts['committed']}")
-    print(f"Packets ok={s.packets}  crc_errors={s.crc_errors}  frames_lost={s.frames_lost}  "
-          f"bytes_discarded={s.bytes_discarded}  usb_disconnects={disconnects}")
+    print(f"\nStreamed {sender.sent_samples / config.SAMPLE_RATE_HZ:.2f} s of audio ({args.format}).")
+    print(
+        f"WhisperLive events: ready={counts['ready']} partial={counts['partial']} "
+        f"committed={counts['committed']}"
+    )
+    print(
+        f"Packets ok={s.packets}  crc_errors={s.crc_errors}  frames_lost={s.frames_lost}  "
+        f"bytes_discarded={s.bytes_discarded}  usb_disconnects={disconnects}"
+    )
     if args.save_wav:
         print(f"Audio sent to the server saved to {args.save_wav.resolve()}")
     if total_samples == 0:
@@ -258,21 +277,26 @@ def main() -> int:
     if counts["ready"] == 0:
         print("The server never reported ready: check that run_server.py is running and the host/port match.")
     elif counts["partial"] + counts["committed"] == 0:
-        print("Connected but no text came back. Make sure the server was started WITHOUT "
-              "--raw_pcm_input (it would misread the audio), and check that --save-wav sounds right.")
+        print(
+            "Connected but no text came back. Make sure the server was started WITHOUT "
+            "--raw_pcm_input (it would misread the audio), and check that --save-wav sounds right."
+        )
     return 0
 
 
 def report(listener: SerialListener, win: dict, port: str) -> None:
     if win["n"] == 0:
-        err = f" ({listener.last_error})" if listener.last_error else ""
+        err = f" ({listener.last_error})" if listener and listener.last_error else ""
         print(f"\n  no data from {port}{err}", flush=True)
         return
     rms = math.sqrt(win["sumsq"] / win["n"])
-    dbfs = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
+    dbfs = 20 * math.log10(rms / config.PCM_INT16_MAX_ABS) if rms > 0 else -120.0
     s = listener.stats
-    print(f"\n  {dbfs:6.1f} dBFS  crc_err={s.crc_errors} lost={s.frames_lost}"
-          + (f" clip={win['clip']}" if win["clip"] else ""), flush=True)
+    print(
+        f"\n  {dbfs:6.1f} dBFS  crc_err={s.crc_errors} lost={s.frames_lost}"
+        + (f" clip={win['clip']}" if win["clip"] else ""),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

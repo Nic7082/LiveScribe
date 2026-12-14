@@ -1,12 +1,12 @@
 """Record (and optionally hear live) the audio the Pico streams over USB.
 
 A bring-up tool for the analog front end and the ADC/DMA/USB path. It:
-  * reads framed packets from the Pico with SerialListener,
-  * removes the ADC's DC bias with a one-pole high-pass (DC blocker),
-  * scales the 12-bit codes to 16-bit PCM and writes a 16 kHz mono WAV,
-  * prints link and signal statistics once per second,
-  * plays the recording back when you stop (Windows, no extra packages), and
-  * with --live, also plays the audio in real time (needs `pip install sounddevice`).
+- reads framed packets from the Pico with SerialListener,
+- removes the ADC's DC bias with a one-pole high-pass (DC blocker),
+- scales the 12-bit codes to 16-bit PCM and writes a 16 kHz mono WAV,
+- prints link and signal statistics once per second,
+- plays the recording back when you stop (Windows, no extra packages), and
+- with --live, also plays the audio in real time (needs `pip install sounddevice`).
 
 Usage, from the repository root:
     py software/tools/listen_to_pico.py                  # record until Ctrl+C, then play
@@ -34,6 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from software.src import config  # noqa: E402
 from software.src.serial_listener import (  # noqa: E402
     AudioPacket,
     SerialListener,
@@ -41,37 +42,37 @@ from software.src.serial_listener import (  # noqa: E402
     wait_for_port,
 )
 
-SAMPLE_RATE_HZ = 16000      # firmware/include/audio_config.h
-FRAME_SIZE_SAMPLES = 320
-ADC_FULL_SCALE = 4095       # 12-bit ADC
-ADC_TO_INT16 = 16           # 12-bit -> 16-bit scaling
-MAX_SILENCE_FILL_FRAMES = 50  # cap on zero-filling for lost frames (1 s)
-
 
 class DCBlocker:
     """y[n] = x[n] - x[n-1] + R*y[n-1]; removes the ADC mid-rail bias."""
 
-    def __init__(self, sample_rate_hz: int, cutoff_hz: float = 20.0) -> None:
+    def __init__(
+        self,
+        sample_rate_hz: int = config.SAMPLE_RATE_HZ,
+        cutoff_hz: float = config.DC_BLOCKER_CUTOFF_HZ,
+    ) -> None:
         self.r = math.exp(-2.0 * math.pi * cutoff_hz / sample_rate_hz)
         self.x_prev: float | None = None
         self.y_prev = 0.0
 
-    def process(self, samples: tuple[int, ...], gain: float) -> tuple[array.array, int]:
+    def process(self, samples: tuple[int, ...], gain: float = config.DEFAULT_GAIN) -> tuple[array.array, int]:
         """Return int16 PCM samples and the number that clipped."""
         if self.x_prev is None:
             self.x_prev = float(samples[0])  # avoid a startup step
         r, x_prev, y_prev = self.r, self.x_prev, self.y_prev
-        scale = ADC_TO_INT16 * gain
-        out = array.array("h", bytes(2 * len(samples)))
+        scale = config.ADC_TO_INT16 * gain
+        pcm_max = int(config.PCM_INT16_MAX)
+        pcm_min = int(config.PCM_INT16_MIN)
+        out = array.array("h", bytes(config.WAV_SAMPLE_WIDTH_BYTES * len(samples)))
         clipped = 0
         for i, x in enumerate(samples):
             y = x - x_prev + r * y_prev
             x_prev, y_prev = x, y
             v = int(y * scale)
-            if v > 32767:
-                v, clipped = 32767, clipped + 1
-            elif v < -32768:
-                v, clipped = -32768, clipped + 1
+            if v > pcm_max:
+                v, clipped = pcm_max, clipped + 1
+            elif v < pcm_min:
+                v, clipped = pcm_min, clipped + 1
             out[i] = v
         self.x_prev, self.y_prev = x_prev, y_prev
         return out, clipped
@@ -80,17 +81,20 @@ class DCBlocker:
 class LivePlayer:
     """Jitter-buffered real-time playback via sounddevice (optional dependency)."""
 
-    def __init__(self, sample_rate_hz: int, latency_s: float = 0.15) -> None:
+    def __init__(self, sample_rate_hz: int = config.SAMPLE_RATE_HZ, latency_s: float = 0.15) -> None:
         import sounddevice as sd
 
         self._buf = bytearray()
         self._lock = threading.Lock()
-        self._prefill = int(latency_s * sample_rate_hz) * 2
+        self._prefill = int(latency_s * sample_rate_hz) * config.WAV_SAMPLE_WIDTH_BYTES
         self._max = self._prefill * 4
         self._started = False
         self.underruns = 0
         self._stream = sd.RawOutputStream(
-            samplerate=sample_rate_hz, channels=1, dtype="int16", callback=self._callback
+            samplerate=sample_rate_hz,
+            channels=config.WAV_CHANNELS,
+            dtype="int16",
+            callback=self._callback,
         )
         self._stream.start()
 
@@ -102,7 +106,7 @@ class LivePlayer:
                 del self._buf[: len(self._buf) - self._prefill]
 
     def _callback(self, outdata, frames, _time, _status) -> None:  # noqa: ANN001
-        need = frames * 2
+        need = frames * config.WAV_SAMPLE_WIDTH_BYTES
         with self._lock:
             if not self._started and len(self._buf) < self._prefill:
                 outdata[:] = bytes(need)
@@ -125,11 +129,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", help="Serial port (default: auto-detect the Pico, e.g. COM5).")
     parser.add_argument("--seconds", type=float, help="Stop after this many seconds (default: Ctrl+C).")
     parser.add_argument("--out", type=Path, help="Output WAV path (default: pico_capture_<time>.wav).")
-    parser.add_argument("--gain", type=float, default=1.0, help="Digital gain applied after DC removal.")
+    parser.add_argument("--gain", type=float, default=config.DEFAULT_GAIN, help="Digital gain applied after DC removal.")
     parser.add_argument("--live", action="store_true", help="Play audio in real time (needs sounddevice).")
     parser.add_argument("--no-playback", action="store_true", help="Don't play the WAV when finished.")
-    parser.add_argument("--raw", action="store_true",
-                        help="Also save the unprocessed 12-bit ADC codes to <out>.raw.csv.")
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Also save the unprocessed 12-bit ADC codes to <out>.raw.csv.",
+    )
     return parser
 
 
@@ -163,27 +170,27 @@ def main() -> int:
     player = None
     if args.live:
         try:
-            player = LivePlayer(SAMPLE_RATE_HZ)
+            player = LivePlayer(config.SAMPLE_RATE_HZ)
         except ImportError:
             print("--live needs sounddevice: pip install sounddevice  (continuing without it)")
 
-    packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=500)
+    packets: queue.Queue[AudioPacket] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)
     stop_event = threading.Event()
-    listener = SerialListener(port, 921600, packets, stop_event)
+    listener = SerialListener(port, config.SERIAL_BAUD, packets, stop_event)
     listener.start()
 
-    dc = DCBlocker(SAMPLE_RATE_HZ)
+    dc = DCBlocker(config.SAMPLE_RATE_HZ)
     raw_file = open(out_path.with_suffix(".raw.csv"), "w") if args.raw else None
     wav = wave.open(str(out_path), "wb")
-    wav.setnchannels(1)
-    wav.setsampwidth(2)
-    wav.setframerate(SAMPLE_RATE_HZ)
+    wav.setnchannels(config.WAV_CHANNELS)
+    wav.setsampwidth(config.WAV_SAMPLE_WIDTH_BYTES)
+    wav.setframerate(config.SAMPLE_RATE_HZ)
 
     print(f"Listening on {port} -> {out_path}  (Ctrl+C to stop)")
     start = time.monotonic()
     last_report = start
     total_samples = 0
-    win = {"n": 0, "min": ADC_FULL_SCALE, "max": 0, "sum": 0, "sumsq": 0.0, "clip": 0, "pkts": 0}
+    win = {"n": 0, "min": config.ADC_FULL_SCALE, "max": 0, "sum": 0, "sumsq": 0.0, "clip": 0, "pkts": 0}
     last_lost = 0
     seen_connections = 0
     disconnects = 0
@@ -192,22 +199,25 @@ def main() -> int:
     try:
         while args.seconds is None or time.monotonic() - start < args.seconds:
             try:
-                packet = packets.get(timeout=0.2)
+                packet = packets.get(timeout=config.CONSUMER_QUEUE_TIMEOUT_S)
             except queue.Empty:
                 packet = None
 
             # Report link drops once, instead of every second.
             if was_connected and not listener.connected:
                 disconnects += 1
-                print(f"  !! {port} disappeared - the Pico dropped off USB "
-                      f"({listener.last_error}). Waiting for it to come back...", flush=True)
+                print(
+                    f"  !! {port} disappeared - the Pico dropped off USB "
+                    f"({listener.last_error}). Waiting for it to come back...",
+                    flush=True,
+                )
             was_connected = listener.connected
 
             if packet is not None and listener.connect_count > seen_connections:
                 # The firmware's sequence counts frames since boot (50/s), so it
                 # tells us whether the Pico rebooted or only the USB link dropped.
                 seen_connections = listener.connect_count
-                uptime_s = packet.sequence * FRAME_SIZE_SAMPLES / SAMPLE_RATE_HZ
+                uptime_s = packet.sequence * config.FRAME_SIZE_SAMPLES / config.SAMPLE_RATE_HZ
                 label = "connected" if seen_connections == 1 else "RECONNECTED"
                 hint = "  <- Pico just rebooted" if seen_connections > 1 and uptime_s < 5 else ""
                 print(f"  {label}: Pico uptime ~{uptime_s:.1f} s (seq {packet.sequence}){hint}", flush=True)
@@ -216,10 +226,10 @@ def main() -> int:
                 # Keep the WAV time-aligned: fill lost frames with silence.
                 lost = listener.stats.frames_lost - last_lost
                 last_lost = listener.stats.frames_lost
-                if 0 < lost <= MAX_SILENCE_FILL_FRAMES and total_samples:
-                    silence = bytes(2 * FRAME_SIZE_SAMPLES * lost)
+                if 0 < lost <= config.MAX_SILENCE_FILL_FRAMES and total_samples:
+                    silence = bytes(config.WAV_SAMPLE_WIDTH_BYTES * config.FRAME_SIZE_SAMPLES * lost)
                     wav.writeframes(silence)
-                    total_samples += FRAME_SIZE_SAMPLES * lost
+                    total_samples += config.FRAME_SIZE_SAMPLES * lost
 
                 pcm, clipped = dc.process(packet.samples, args.gain)
                 pcm_bytes = pcm.tobytes()
@@ -239,16 +249,16 @@ def main() -> int:
                 win["clip"] += clipped
 
             now = time.monotonic()
-            if now - last_report >= 1.0:
+            if now - last_report >= config.STATS_REPORT_INTERVAL_S:
                 if win["n"] or listener.connected:
                     report(listener, win, now - last_report, port)
-                win = {"n": 0, "min": ADC_FULL_SCALE, "max": 0, "sum": 0, "sumsq": 0.0, "clip": 0, "pkts": 0}
+                win = {"n": 0, "min": config.ADC_FULL_SCALE, "max": 0, "sum": 0, "sumsq": 0.0, "clip": 0, "pkts": 0}
                 last_report = now
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
-        listener.join(timeout=1.0)
+        listener.join(timeout=config.THREAD_JOIN_TIMEOUT_S)
         wav.close()
         if raw_file:
             raw_file.close()
@@ -256,12 +266,16 @@ def main() -> int:
             player.close()
 
     s = listener.stats
-    print(f"\nSaved {total_samples / SAMPLE_RATE_HZ:.2f} s to {out_path.resolve()}")
-    print(f"Packets ok={s.packets}  crc_errors={s.crc_errors}  frames_lost={s.frames_lost}  "
-          f"bytes_discarded={s.bytes_discarded}  usb_disconnects={disconnects}")
+    print(f"\nSaved {total_samples / config.SAMPLE_RATE_HZ:.2f} s to {out_path.resolve()}")
+    print(
+        f"Packets ok={s.packets}  crc_errors={s.crc_errors}  frames_lost={s.frames_lost}  "
+        f"bytes_discarded={s.bytes_discarded}  usb_disconnects={disconnects}"
+    )
     if disconnects:
-        print("The Pico kept dropping off USB. Try another cable/port (no hub), and run once with the\n"
-              "mic circuit unplugged from 3V3/GND - if that fixes it, the circuit is browning out the Pico.")
+        print(
+            "The Pico kept dropping off USB. Try another cable/port (no hub), and run once with the\n"
+            "mic circuit unplugged from 3V3/GND - if that fixes it, the circuit is browning out the Pico."
+        )
 
     if total_samples == 0:
         print("No audio received. Check that the firmware is flashed and nothing else has the port open.")
@@ -282,8 +296,8 @@ def report(listener: SerialListener, win: dict, elapsed: float, port: str) -> No
     rate = win["n"] / elapsed
     mean = win["sum"] / win["n"]
     rms = math.sqrt(win["sumsq"] / win["n"])
-    dbfs = 20 * math.log10(rms / 32768) if rms > 0 else -120.0
-    rail = " RAIL!" if win["min"] <= 0 or win["max"] >= ADC_FULL_SCALE else ""
+    dbfs = 20 * math.log10(rms / config.PCM_INT16_MAX_ABS) if rms > 0 else -120.0
+    rail = " RAIL!" if win["min"] <= 0 or win["max"] >= config.ADC_FULL_SCALE else ""
     meter = "#" * max(0, min(40, int((dbfs + 80) / 2)))
     s = listener.stats
     print(
